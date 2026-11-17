@@ -1,5 +1,6 @@
 # окружение
 .venv/
+.omc/
 __pycache__/
 *.pyc
 
@@ -11,6 +12,7 @@ buffer_config.json
 # рабочие файлы
 buffer_posts.json
 upload.log
+autorun.log
 check_report.txt
 queue/
 done/

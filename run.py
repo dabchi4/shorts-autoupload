@@ -121,7 +121,14 @@ def main():
             # защита от повторной заливки
             if not a.force:
                 local = [{"key": str(j.folder), "title": j.title, "duration": video_duration(j.video)} for j in jobs]
-                dup = match_folders(local, remote)
+                # ролики канала, уже закреплённые метками за другими папками, — не кандидаты в дубли
+                owned = set()
+                if ch.source.exists():
+                    for f in ch.source.iterdir():
+                        u = uploaded_info(f, ch.marker) if f.is_dir() else None
+                        if u and u.get("video_id"):
+                            owned.add(u["video_id"])
+                dup = match_folders(local, [r for r in remote if r["id"] not in owned])
                 fresh = []
                 for j in jobs:
                     m = dup.get(str(j.folder))
