@@ -12,6 +12,7 @@ python run.py --profile Main --limit 2          # не больше 2 ролик
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import traceback
 from datetime import datetime, timedelta
@@ -23,6 +24,7 @@ from yz import buffer, tiktok, vk
 from yz.browser import open_profile, save_traffic
 from yz.config import ERRORS, ROOT, load_channels
 from yz.info import SKIP, InfoError, load_job, mark_uploaded, uploaded_info, video_duration
+from yz.lock import Busy, upload_lock
 from yz.match import match_folders
 from yz.schedule import assign_slots
 from yz.studio import list_channel_videos, switch_channel, upload
@@ -62,7 +64,7 @@ def vk_scheduled(ch) -> list[dict]:
     return out
 
 
-def pending_jobs(ch, only: Path | None):
+def pending_jobs(ch, only: Path | None, fields: dict | None = None):
     if only:
         folders = [only.resolve()] if only.resolve().parent == ch.source.resolve() else []
     else:
@@ -75,6 +77,9 @@ def pending_jobs(ch, only: Path | None):
     for folder in folders:
         if ch.already_posted(folder) or (folder / SKIP).exists():
             continue
+        # папкой управляет Shorts Studio: время и площадки выбирает автор, сама она никуда не уходит
+        if not only and ch.platform in ("youtube", "buffer") and (folder / "studio.txt").exists():
+            continue
         if any(x in folder.name.lower() for x in exclude):
             continue
         # include_info = текст, который должен быть в info.txt (например «Реклама Robux Farm»)
@@ -84,7 +89,7 @@ def pending_jobs(ch, only: Path | None):
             if not info.exists() or need not in info.read_text(encoding="utf-8", errors="ignore").lower():
                 continue
         try:
-            job = load_job(folder, ch.name, ch.defaults)
+            job = load_job(folder, ch.name, ch.defaults, fields)
         except InfoError as e:
             log(f"ПРОПУСК {ch.name}: {e}")
             continue
@@ -107,11 +112,23 @@ def main():
     ap.add_argument("--at", help='время публикации "ГГГГ-ММ-ДД ЧЧ:ММ" по часам компьютера (только вместе с --only)')
     ap.add_argument("--force", action="store_true", help="заливать даже если похожий ролик уже есть на канале")
     ap.add_argument("--start", help='слоты не раньше этого дня "ГГГГ-ММ-ДД"')
+    ap.add_argument("--fields", type=Path, help="JSON с правками поверх info.txt: title, description, paid, caption (только с --only)")
+    ap.add_argument("--wait", type=int, default=3600, help="сколько секунд ждать, если уже идёт другая заливка")
     a = ap.parse_args()
+    try:
+        # один браузер и одни метки на всех: Планировщик, Shorts Studio и запуск руками ждут друг друга
+        with upload_lock("run.py " + (a.channel or a.profile), a.wait, log):
+            return work(a)
+    except Busy as e:
+        log(f"✖ {e}")
+        return 1
 
+
+def work(a):
+    fields = json.loads(a.fields.read_text(encoding="utf-8")) if a.fields and a.only else {}
     channels = [c for c in load_channels().values()
                 if c.enabled and c.profile == a.profile and (not a.channel or c.name == a.channel)]
-    plan = [(ch, pending_jobs(ch, a.only)) for ch in channels]
+    plan = [(ch, pending_jobs(ch, a.only, fields)) for ch in channels]
     plan = [(ch, jobs) for ch, jobs in plan if jobs]
     if not plan:
         log("Нечего заливать")
@@ -172,7 +189,7 @@ def main():
                     m = dup.get(str(j.folder))
                     if m:
                         log(f"  ПРОПУСК {j.folder.name}: похоже, уже на канале ({m.level}) — «{m.video['title']}» "
-                            f"{m.video.get('date', '')} id {m.video['id']}. Проверь и запусти check.py --mark, "
+                            f"{m.video.get('status', '')} {m.video.get('date', '')} id {m.video['id']}. Проверь и запусти check.py --mark, "
                             f"или --force, если это другой ролик")
                     else:
                         fresh.append(j)
@@ -224,7 +241,7 @@ def main():
                     continue
                 try:
                     if ch.platform == "buffer":
-                        text = tiktok.tiktok_caption(job, ch.defaults.get("title_suffix", ""))
+                        text = fields.get("caption") or tiktok.tiktok_caption(job, ch.defaults.get("title_suffix", ""))
                         log(f"  подпись TikTok: «{text}»")
                         post = buffer.post_video(bcfg, bch, job, text, draft=a.dry_run, log=log)
                         log(f"✔ Buffer: пост {post['id']} — {post['status']} {post.get('dueAt') or ''}")

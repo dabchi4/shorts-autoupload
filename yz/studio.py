@@ -559,16 +559,34 @@ def publish_now_on_edit(page: Page, video_id: str, account: int = 0):
     reschedule_on_edit(page, video_id, None, account)
 
 
-def reschedule_on_edit(page: Page, video_id: str, when: datetime | None, account: int = 0):
+PUBLIC, SCHEDULED, PRIVATE = ("Для всех", "Public"), ("Отложенная публикация", "Scheduled"), ("Ограниченный доступ", "Private")
+
+
+def reschedule_on_edit(page: Page, video_id: str, when: datetime | None, account: int = 0, keep_public: bool = False):
     """Страница редактирования готового ролика: перенести отложенную публикацию на when
-    (местное время) или опубликовать сразу (when=None)."""
+    (местное время) или опубликовать сразу (when=None). keep_public — не трогать ролик, который уже вышел."""
+    job = VideoJob(folder=Path("."), channel="", video=Path("."), title="", publish_at=when, publish_now=when is None)
+    _visibility_on_edit(page, video_id, job, PUBLIC if when is None else SCHEDULED, account, keep_public)
+
+
+def unschedule_on_edit(page: Page, video_id: str, account: int = 0):
+    """Снять отложенный ролик с публикации: он остаётся на канале с ограниченным доступом."""
+    job = VideoJob(folder=Path("."), channel="", video=Path("."), title="", publish_at=None, publish_now=False)
+    _visibility_on_edit(page, video_id, job, PRIVATE, account, keep_public=True)
+
+
+def _visibility_on_edit(page: Page, video_id: str, job: VideoJob, want: tuple, account: int, keep_public: bool):
     page.goto(f"https://studio.youtube.com/video/{video_id}/edit?authuser={account}", wait_until="domcontentloaded")
     page.wait_for_selector("#title-textarea #textbox", timeout=60_000)
     _pause(page, 2000)
+    side = page.locator("ytcp-video-metadata-editor-sidepanel").inner_text()
+    if keep_public and any(w in side for w in PUBLIC) and not any(w in side for w in SCHEDULED):
+        raise UploadError("Ролик уже вышел на YouTube, поэтому его публикацию не меняю")
+    if want is PRIVATE and any(w in side for w in PRIVATE) and not any(w in side for w in SCHEDULED):
+        return  # уже снят
     page.locator("ytcp-video-metadata-editor-sidepanel #select-button").first.click()
     pop = page.locator("ytcp-video-visibility-edit-popup")
     pop.locator("#save-button").wait_for(state="visible", timeout=20_000)
-    job = VideoJob(folder=Path("."), channel="", video=Path("."), title="", publish_at=when, publish_now=when is None)
     set_visibility(page, job, root=pop)
     pop.locator("#save-button").click()  # «ОК» в окне доступа
     _pause(page, 1000)
@@ -584,8 +602,7 @@ def reschedule_on_edit(page: Page, video_id: str, when: datetime | None, account
         if b.count() and b.first.is_visible():
             b.first.click()
     side = page.locator("ytcp-video-metadata-editor-sidepanel").inner_text()
-    want = ("Для всех", "Public") if when is None else ("Отложенная публикация", "Scheduled")
-    if not any(w in side for w in want):
+    if not any(w in side for w in want) or want is PRIVATE and any(w in side for w in SCHEDULED):
         raise UploadError(f"После сохранения доступ не «{want[0]}»: {' '.join(side.split())[:120]}")
 
 

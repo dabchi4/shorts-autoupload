@@ -167,7 +167,8 @@ def mark_uploaded(folder: Path, marker: str = UPLOADED, **data):
 
 # ---------- сборка задания ----------
 
-def load_job(folder: Path, channel: str, defaults: dict[str, str] | None = None) -> VideoJob:
+def load_job(folder: Path, channel: str, defaults: dict[str, str] | None = None, fields: dict | None = None) -> VideoJob:
+    """fields — правки автора из Shorts Studio поверх info.txt: title, description, paid."""
     defaults = defaults or {}
     info_path = folder / "info.txt"
     text = info_path.read_text(encoding="utf-8-sig") if info_path.exists() else ""
@@ -175,6 +176,11 @@ def load_job(folder: Path, channel: str, defaults: dict[str, str] | None = None)
     # «Платная реклама: да» или строка вида «Реклама X: 42–53 с; при загрузке отметить "Платная реклама"»
     paid = raw.get("paid_promotion", "").strip().lower() in {"да", "yes", "1"} or any(
         re.match(r"\s*реклама\b", ln, re.I) and "платная реклама" in ln.lower() for ln in text.splitlines())
+    for k in ("title", "description"):
+        if (fields or {}).get(k) is not None:
+            raw[k] = fields[k]
+    if (fields or {}).get("paid") is not None:
+        paid = bool(fields["paid"])
 
     video = pick_video(folder)
 
