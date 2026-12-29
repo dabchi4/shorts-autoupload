@@ -31,6 +31,8 @@ class Channel:
         """Файл-метка «залито» в папке ролика: у YouTube — uploaded.txt, у остальных — свой на каждое назначение."""
         if self.platform == "youtube":
             return "uploaded.txt"
+        if self.platform == "vk":
+            return f"uploaded_vk_{self.defaults.get('vk_group') or self.name}.txt"
         # TikTok (браузер или Buffer) — метка на аккаунт, чтобы разные способы заливки видели друг друга
         return f"uploaded_tiktok_{self.defaults.get('tiktok_account') or self.name}.txt"
 

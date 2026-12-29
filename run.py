@@ -19,7 +19,7 @@ from pathlib import Path
 
 from contextlib import nullcontext
 
-from yz import buffer, tiktok
+from yz import buffer, tiktok, vk
 from yz.browser import open_profile, save_traffic
 from yz.config import ERRORS, ROOT, load_channels
 from yz.info import SKIP, InfoError, load_job, mark_uploaded, uploaded_info, video_duration
@@ -36,7 +36,7 @@ def log(msg: str):
 
 
 def save_error(page, job, exc: Exception) -> Path:
-    d = ERRORS / f"{datetime.now():%Y%m%d_%H%M%S}_{job.channel}_{job.folder.name[:40]}"
+    d = ERRORS / f"{datetime.now():%Y%m%d_%H%M%S}_{job.channel}_{job.folder.name[:40].rstrip(' .')}"  # Windows срезает хвостовые пробелы/точки
     d.mkdir(parents=True, exist_ok=True)
     try:
         page.screenshot(path=str(d / "screen.png"))
@@ -47,19 +47,51 @@ def save_error(page, job, exc: Exception) -> Path:
     return d
 
 
+def vk_scheduled(ch) -> list[dict]:
+    """Клипы сообщества ch из меток всех VK-секций с тем же vk_group (для слотов и защиты от дублей)."""
+    group = ch.defaults.get("vk_group")
+    out = []
+    for c in load_channels().values():
+        if c.platform != "vk" or c.defaults.get("vk_group") != group or not c.source.exists():
+            continue
+        for f in c.source.iterdir():
+            u = uploaded_info(f, c.marker) if f.is_dir() else None
+            if u and u.get("publish_at"):
+                out.append({"id": u.get("video_id") or u.get("url", ""), "title": u.get("title", ""),
+                            "status": u.get("status", ""), "date": u["publish_at"], "duration": None})
+    return out
+
+
 def pending_jobs(ch, only: Path | None):
     if only:
         folders = [only.resolve()] if only.resolve().parent == ch.source.resolve() else []
     else:
-        folders = sorted(p for p in ch.source.iterdir() if p.is_dir()) if ch.source.exists() else []
+        # служебные папки (_Компиляции, .tmp …) — не ролики
+        folders = sorted(p for p in ch.source.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))) \
+            if ch.source.exists() else []
+    # exclude = часть имени папки, через запятую — не заливать в это назначение (например ролик с чужим IP)
+    exclude = [x.strip().lower() for x in ch.defaults.get("exclude", "").split(",") if x.strip()]
     jobs = []
     for folder in folders:
         if ch.already_posted(folder) or (folder / SKIP).exists():
             continue
+        if any(x in folder.name.lower() for x in exclude):
+            continue
+        # include_info = текст, который должен быть в info.txt (например «Реклама Robux Farm»)
+        need = ch.defaults.get("include_info", "").strip().lower()
+        if need:
+            info = folder / "info.txt"
+            if not info.exists() or need not in info.read_text(encoding="utf-8", errors="ignore").lower():
+                continue
         try:
-            jobs.append(load_job(folder, ch.name, ch.defaults))
+            job = load_job(folder, ch.name, ch.defaults)
         except InfoError as e:
             log(f"ПРОПУСК {ch.name}: {e}")
+            continue
+        if ch.defaults.get("ignore_info_dates", "").lower() in ("1", "yes", "да", "true"):
+            # «Публикация:» в info.txt — для другой площадки; здесь время только по slots
+            job.publish_now, job.publish_at = False, None
+        jobs.append(job)
     return jobs
 
 
@@ -72,7 +104,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="не нажимать «Сохранить»")
     ap.add_argument("--plan", action="store_true", help="только показать, что и когда будет залито")
     ap.add_argument("--now", action="store_true", help="опубликовать сразу (только вместе с --only)")
+    ap.add_argument("--at", help='время публикации "ГГГГ-ММ-ДД ЧЧ:ММ" по часам компьютера (только вместе с --only)')
     ap.add_argument("--force", action="store_true", help="заливать даже если похожий ролик уже есть на канале")
+    ap.add_argument("--start", help='слоты не раньше этого дня "ГГГГ-ММ-ДД"')
     a = ap.parse_args()
 
     channels = [c for c in load_channels().values()
@@ -109,12 +143,16 @@ def main():
             elif ch.platform == "tiktok":
                 save_traffic(page.context, "light")  # прокси с лимитом: не грузить видео ленты
                 remote = tiktok.list_posts(page)
+            elif ch.platform == "vk":
+                # отложенные клипы VK видны только по нашим меткам — собираем их со всех секций этого сообщества,
+                # чтобы слоты не пересекались между запусками
+                remote = vk_scheduled(ch)
             else:
                 switch_channel(page, ch.channel_id, ch.handle, ch.account)
                 remote = list_channel_videos(page, ch.channel_id, ch.account)
 
             log(f"  на площадке найдено роликов: {len(remote)}")
-            if not remote and not a.force and ch.platform != "buffer":
+            if not remote and not a.force and ch.platform not in ("buffer", "vk"):
                 log("  ✖ Не удалось прочитать список роликов — без него нельзя проверить дубли, канал пропущен")
                 fail += 1
                 continue
@@ -126,8 +164,8 @@ def main():
                 if ch.source.exists():
                     for f in ch.source.iterdir():
                         u = uploaded_info(f, ch.marker) if f.is_dir() else None
-                        if u and u.get("video_id"):
-                            owned.add(u["video_id"])
+                        if u and (u.get("video_id") or u.get("post_id")):  # post_id — пост Buffer
+                            owned.add(u.get("video_id") or u.get("post_id"))
                 dup = match_folders(local, [r for r in remote if r["id"] not in owned])
                 fresh = []
                 for j in jobs:
@@ -140,7 +178,9 @@ def main():
                         fresh.append(j)
                 jobs = fresh
             if ch.platform == "buffer":
-                jobs = jobs[: a_limit_buffer]  # бесплатный Buffer: максимум 10 запланированных на канал
+                # бесплатный Buffer: максимум 10 запланированных на канал — берём ближайшие по времени
+                jobs.sort(key=lambda j: (j.publish_at is not None, j.publish_at or datetime.min))
+                jobs = jobs[: a_limit_buffer]
             elif a.limit:
                 jobs = jobs[: a.limit]
 
@@ -149,15 +189,24 @@ def main():
                     raise SystemExit("--now только вместе с --only (одна папка)")
                 for j in jobs:
                     j.publish_now, j.publish_at = True, None
+            if a.at:
+                if not a.only:
+                    raise SystemExit("--at только вместе с --only (одна папка)")
+                at = datetime.strptime(a.at, "%Y-%m-%d %H:%M")
+                if at < datetime.now() + timedelta(minutes=20):
+                    raise SystemExit(f"--at {a.at}: время уже прошло или слишком близко")
+                for j in jobs:
+                    j.publish_now, j.publish_at = False, at
             # время публикации для роликов без «Публикация:» — по слотам канала
             slots = ch.defaults.get("slots", "")
             if ch.platform == "tiktok" and not slots and not a.now:
                 log("  TikTok без slots и без --now опубликовал бы всё разом — канал пропущен")
                 continue
             if slots:
-                acc = ch.defaults.get("tiktok_account") or ch.name
-                assign_slots([j for j in jobs if not j.publish_now], slots, remote, ch.source, marker=ch.marker,
-                             reserved=reserved_slots.setdefault(acc, set()))
+                acc = ch.defaults.get("tiktok_account") or ch.defaults.get("vk_group") or ch.name
+                start = max(datetime.now(), datetime.strptime(a.start, "%Y-%m-%d")) if a.start else None
+                assign_slots([j for j in jobs if not j.publish_now], slots, remote, ch.source, now=start,
+                             marker=ch.marker, reserved=reserved_slots.setdefault(acc, set()))
             if ch.platform in ("tiktok", "buffer"):
                 limit = datetime.now() + timedelta(days=9, hours=12)  # TikTok планирует максимум ~10 дней вперёд
                 far = [j for j in jobs if j.publish_at and j.publish_at > limit]
@@ -184,6 +233,19 @@ def main():
                                           account=bch["name"], via="buffer", post_id=post["id"],
                                           publish_at=(job.publish_at or datetime.now()).isoformat(timespec="minutes"),
                                           status="Отложенная публикация" if job.publish_at else "Опубликовано",
+                                          how="run.py")
+                        ok += 1
+                        continue
+                    if ch.platform == "vk":
+                        caption = vk.vk_caption(job)
+                        r = vk.upload(page, job, caption, ch.defaults["vk_group"], ch.defaults.get("vk_group_name", ""),
+                                      dry_run=a.dry_run, log=log)
+                        log(f"✔ VK: {('запланирован' if r['scheduled'] else 'опубликован') if r['posted'] else 'тест'} {r['url']}")
+                        if r["posted"]:
+                            mark_uploaded(job.folder, ch.marker, url=r["url"], video_id=r["url"].rsplit("clip", 1)[-1],
+                                          title=job.title, channel=ch.name, platform="vk", group=ch.defaults["vk_group"],
+                                          publish_at=(job.publish_at or datetime.now()).isoformat(timespec="minutes"),
+                                          status="Отложенная публикация" if r["scheduled"] else "Опубликовано",
                                           how="run.py")
                         ok += 1
                         continue
@@ -215,7 +277,8 @@ def main():
                     d = save_error(page, job, e)
                     log(f"✖ {job.folder.name}: {e}  (скриншот: {d.relative_to(ROOT)})")
                     fail += 1
-                    if a.dry_run or a.only:
+                    if a.dry_run or a.only or ch.platform == "vk":
+                        # VK: каждая неудачная попытка оставляет черновик клипа — не плодим их, стоп
                         break
     log(f"Готово: успешно {ok}, ошибок {fail}")
     return 1 if fail else 0

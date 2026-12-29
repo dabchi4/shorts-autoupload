@@ -46,6 +46,16 @@ def parse_slots(spec: str) -> list[tuple[int, int]]:
     return sorted(out)
 
 
+def _iso(s: str) -> datetime | None:
+    """«2026-11-26T21:00» → datetime; дата Studio без времени → None."""
+    if "T" not in (s or ""):
+        return None
+    try:
+        return datetime.fromisoformat(s).replace(second=0, microsecond=0)
+    except ValueError:
+        return None
+
+
 def assign_slots(jobs, spec: str, remote: list[dict], source: Path, now: datetime | None = None,
                  marker: str = "uploaded.txt", reserved: set | None = None):
     """reserved — общий набор уже выданных в этом запуске слотов (несколько папок → один аккаунт)."""
@@ -54,8 +64,14 @@ def assign_slots(jobs, spec: str, remote: list[dict], source: Path, now: datetim
         return
     now = now or datetime.now()
     busy: Counter[date] = Counter()
+    # taken — точно известные занятые слоты (время из меток / VK) и выданные в этом запуске
+    taken: set[datetime] = reserved if reserved is not None else set()
     for r in remote:
         if r.get("status") in {"Опубликовано", "Отложенная публикация", "Published", "Scheduled"}:
+            exact = _iso(r.get("date", ""))
+            if exact:
+                taken.add(exact)
+                continue
             d = parse_studio_date(r.get("date", ""))
             if d and d >= now.date():
                 busy[d] += 1
@@ -66,9 +82,8 @@ def assign_slots(jobs, spec: str, remote: list[dict], source: Path, now: datetim
             if u and u.get("publish_at") and u.get("video_id") not in seen_ids:
                 busy[datetime.fromisoformat(u["publish_at"]).date()] += 1
 
-    # busy[d] — сколько роликов на канале уже стоит на этот день (точное время Studio в списке не показывает,
-    # считаем, что они заняли первые слоты дня); taken — слоты, выданные в этом запуске
-    taken: set[datetime] = reserved if reserved is not None else set()
+    # busy[d] — сколько роликов на канале уже стоит на этот день без точного времени (Studio в списке его
+    # не показывает — считаем, что они заняли первые слоты дня)
     taken |= {j.publish_at for j in jobs if j.publish_at}
     day = now.date()
     for job in jobs:

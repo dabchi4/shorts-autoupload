@@ -11,6 +11,8 @@ from pathlib import Path
 VIDEO_EXT = {".mp4", ".mov", ".webm", ".mkv"}
 IMAGE_EXT = {".jpg", ".jpeg", ".png"}
 NO_SUBS_RE = re.compile(r"\(\s*без субтитров\s*\)", re.I)
+# «(старая)», «(без субтитров, старая)» — прошлые версии; «(полная версия)» — длинная, не для Shorts
+OLD_RE = re.compile(r"\([^)]*(старая|полная версия)[^)]*\)", re.I)
 DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+")
 UPLOADED = "uploaded.txt"
 SKIP = "skip.txt"  # положить в папку ролика — скрипт её не заливает
@@ -41,6 +43,8 @@ KEYS = {
     "для детей": "made_for_kids",
     "реклама": "ad_rating",
     "ии": "ai",
+    "платная реклама": "paid_promotion",
+    "язык": "language",
     # служебные — читаются, но в YouTube не отправляются
     "длительность": "duration",
     "вопрос в комменты": "comment_question",
@@ -72,6 +76,8 @@ class VideoJob:
     ad_rating: str = ""   # «ничего» → в анкете рекламодателей «Ничего из указанного выше»
     ai: str = ""          # «да»/«нет» — вопрос про ИИ/изменённый контент; пусто — не трогать
     comment_question: str = ""
+    paid_promotion: bool = False  # в ролике прямая реклама → YouTube «Да, в видео есть прямая реклама»
+    language: str = ""  # «Язык видео» в YouTube («русский»); пусто — не трогать
 
     @property
     def name(self) -> str:
@@ -120,7 +126,7 @@ def parse_date(value: str) -> datetime:
 def pick_video(folder: Path) -> Path:
     """Видео в самой папке (подпапки вроде «до зазыва» не смотрим), версия «(без субтитров)» — запасная."""
     videos = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXT]
-    main = [p for p in videos if not NO_SUBS_RE.search(p.stem)]
+    main = [p for p in videos if not NO_SUBS_RE.search(p.stem) and not OLD_RE.search(p.stem)]
     if len(main) == 1:
         return main[0].resolve()
     if not main and len(videos) == 1:
@@ -164,7 +170,11 @@ def mark_uploaded(folder: Path, marker: str = UPLOADED, **data):
 def load_job(folder: Path, channel: str, defaults: dict[str, str] | None = None) -> VideoJob:
     defaults = defaults or {}
     info_path = folder / "info.txt"
-    raw = parse_info(info_path.read_text(encoding="utf-8-sig")) if info_path.exists() else {}
+    text = info_path.read_text(encoding="utf-8-sig") if info_path.exists() else ""
+    raw = parse_info(text)
+    # «Платная реклама: да» или строка вида «Реклама X: 42–53 с; при загрузке отметить "Платная реклама"»
+    paid = raw.get("paid_promotion", "").strip().lower() in {"да", "yes", "1"} or any(
+        re.match(r"\s*реклама\b", ln, re.I) and "платная реклама" in ln.lower() for ln in text.splitlines())
 
     video = pick_video(folder)
 
@@ -230,4 +240,6 @@ def load_job(folder: Path, channel: str, defaults: dict[str, str] | None = None)
         ad_rating=(raw.get("ad_rating") or defaults.get("ad_rating", "")).strip(),
         ai=(raw.get("ai") or defaults.get("ai", "")).strip().lower(),
         comment_question=raw.get("comment_question", ""),
+        paid_promotion=paid,
+        language=(raw.get("language") or defaults.get("language", "")).strip(),
     )

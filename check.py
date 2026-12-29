@@ -21,7 +21,7 @@ def local_items(ch):
     items = []
     if not ch.source.exists():
         return items
-    for folder in sorted(p for p in ch.source.iterdir() if p.is_dir()):
+    for folder in sorted(p for p in ch.source.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))):
         info = folder / "info.txt"
         raw = parse_info(info.read_text(encoding="utf-8-sig")) if info.exists() else {}
         title = raw.get("title") or title_from_folder(folder)

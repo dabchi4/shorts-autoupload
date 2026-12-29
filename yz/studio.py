@@ -9,6 +9,8 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 
 from patchright.sync_api import Locator, Page
 from patchright.sync_api import TimeoutError as PwTimeout
@@ -164,8 +166,15 @@ def fill_details(page: Page, job: VideoJob, notes: list[str]):
         if altered.count():
             altered.click()
 
+    if job.paid_promotion:
+        set_paid_promotion(page, d)
+        notes.append("отмечено: в видео есть прямая реклама")
+
     if job.tags:
         set_tags(page, job.tags)
+
+    if job.language:
+        set_language(page, job.language, notes)
 
     if job.game:
         set_category(page, "CREATOR_VIDEO_CATEGORY_GADGETS")
@@ -178,6 +187,23 @@ def fill_details(page: Page, job: VideoJob, notes: list[str]):
     got_desc = _read_box(desc)
     if got_desc.split() != job.description.split():
         raise UploadError("Описание не совпало после ввода")
+
+
+def set_paid_promotion(page: Page, root):
+    """Раздел «Прямая реклама» → «Да, в видео есть прямая реклама» (+ согласие, если YouTube его спросит)."""
+    sel = root.locator("ytcp-paid-product-placement-select")
+    sel.wait_for(state="attached", timeout=15_000)
+    sel.scroll_into_view_if_needed()
+    yes = sel.locator("tp-yt-paper-radio-button").filter(has_text=re.compile(r"^\s*Да|^\s*Yes", re.I)).first
+    yes.click()
+    _pause(page, 800)
+    if yes.get_attribute("aria-checked") != "true":
+        raise UploadError("Не удалось отметить «в видео есть прямая реклама»")
+    # иногда YouTube просит подтвердить, что зрители будут предупреждены
+    agree = page.locator("ytcp-dialog:visible #confirm-button, tp-yt-paper-dialog:visible #confirm-button")
+    if agree.count():
+        agree.first.click()
+        _pause(page, 500)
 
 
 TRUST_DIALOG = "yt-trust-tiers-wizard-dialog"
@@ -270,6 +296,30 @@ def set_tags(page: Page, tags: list[str]):
         raise UploadError(f"Теги не добавились: {missing}")
 
 
+def set_language(page: Page, language: str, notes: list[str]):
+    """«Язык видео» в дополнительных настройках (07.12: для русских каналов — «Русский»; без него новые ролики
+    уходили зрителям другой страны). Не роняет загрузку: если поле не нашлось — заметка, язык ставят вручную."""
+    want = language.strip()[:1].upper() + language.strip()[1:].lower()
+    try:
+        trig = page.locator(f"{DLG} ytcp-form-language-input ytcp-dropdown-trigger, "
+                            f"{DLG} #language-input ytcp-dropdown-trigger").first
+        trig.scroll_into_view_if_needed(timeout=5000)
+        if want.lower() in trig.inner_text().lower():
+            notes.append(f"язык видео: {want} (уже стоял)")
+            return
+        trig.click()
+        opt = page.locator("tp-yt-paper-item").filter(has_text=re.compile(rf"^\s*{re.escape(want)}\s*$")).first
+        opt.wait_for(state="visible", timeout=5000)
+        opt.click()
+        _pause(page, 500)
+        if want.lower() not in trig.inner_text().lower():
+            raise UploadError("выбор не применился")
+        notes.append(f"язык видео: {want}")
+    except Exception as e:      # noqa: BLE001 — язык не должен срывать загрузку
+        page.keyboard.press("Escape")
+        notes.append(f"ЯЗЫК ВИДЕО НЕ ВЫСТАВЛЕН ({e.__class__.__name__}) — поставь вручную «{want}»")
+
+
 def set_category(page: Page, test_id: str):
     trig = page.locator(f"{DLG} ytcp-form-select#category ytcp-dropdown-trigger")
     trig.click()
@@ -349,8 +399,9 @@ def set_related_video(page: Page, url_or_id: str):
         raise UploadError(f"Связанное видео не встало: ожидалось «{title}»")
 
 
-def set_visibility(page: Page, job: VideoJob):
-    d = page.locator(DLG)
+def set_visibility(page: Page, job: VideoJob, root: Locator | None = None):
+    """Доступ/расписание. root — окно загрузки (по умолчанию) или окно доступа на странице редактирования."""
+    d = root if root is not None else page.locator(DLG)
     if job.publish_now or job.publish_at is None:
         name = "PUBLIC" if job.publish_now else "PRIVATE"
         radio = d.locator(f"tp-yt-paper-radio-button[name={name}]")
@@ -400,7 +451,7 @@ def set_visibility(page: Page, job: VideoJob):
     got_time = tinp.input_value().strip()
     if date_text not in got_date or got_time != job.publish_at.strftime("%H:%M"):
         raise UploadError(f"Дата публикации не встала: {got_date} {got_time}, ожидалось {date_text} {job.publish_at:%H:%M}")
-    err = _js(page, """() => [...document.querySelectorAll('ytcp-uploads-dialog ytcp-visibility-scheduler ytcp-form-error-tip')]
+    err = _js(page, """() => [...document.querySelectorAll('ytcp-visibility-scheduler ytcp-form-error-tip')]
                                .filter(t => t.offsetParent !== null).map(t => t.innerText.trim()).filter(Boolean).join('; ') || null""")
     if err:
         raise UploadError(f"Studio не принял дату: {err}")
@@ -442,7 +493,9 @@ def list_channel_videos(page: Page, channel_id: str, account: int = 0, kind: str
             cells = r["cells"]
             status = next((c for c in cells if c in {"Опубликовано", "Отложенная публикация", "Черновик",
                                                        "Загружено", "Обработка", "Published", "Scheduled", "Draft"}), "")
-            date = next((c for c in cells if re.search(r"\d{4}\s*г\.|\b\d{4}\b", c) and re.search(r"[а-яa-z]", c, re.I)), "")
+            # «21 дек. 2026 г.» / «Dec 21, 2026»; название с годом («…в 2006…») датой не считать
+            date = next((c for c in cells if c != r["title"] and (
+                re.search(r"\b\d{1,2}\s+[а-яё]+\.?\s+\d{4}", c, re.I) or re.search(r"\b[a-z]{3,}\.?\s+\d{1,2},\s+\d{4}", c, re.I))), "")
             out.append({"id": r["id"], "title": r["title"], "duration": _mmss(cells[0]) if cells else None,
                         "status": status, "date": date})
         nxt = page.locator("ytcp-table-footer #navigate-after:not([disabled])")
@@ -499,6 +552,41 @@ def set_related_on_edit(page: Page, video_id: str, target: str, account: int = 0
                            timeout=30_000)
     _pause(page, 1000)
     return f"заменено (было: {before.replace('Видео по теме', '').strip() or 'пусто'})"
+
+
+def publish_now_on_edit(page: Page, video_id: str, account: int = 0):
+    """Уже залитый (запланированный/приватный) ролик → «Открытый доступ» сейчас, через страницу редактирования."""
+    reschedule_on_edit(page, video_id, None, account)
+
+
+def reschedule_on_edit(page: Page, video_id: str, when: datetime | None, account: int = 0):
+    """Страница редактирования готового ролика: перенести отложенную публикацию на when
+    (местное время) или опубликовать сразу (when=None)."""
+    page.goto(f"https://studio.youtube.com/video/{video_id}/edit?authuser={account}", wait_until="domcontentloaded")
+    page.wait_for_selector("#title-textarea #textbox", timeout=60_000)
+    _pause(page, 2000)
+    page.locator("ytcp-video-metadata-editor-sidepanel #select-button").first.click()
+    pop = page.locator("ytcp-video-visibility-edit-popup")
+    pop.locator("#save-button").wait_for(state="visible", timeout=20_000)
+    job = VideoJob(folder=Path("."), channel="", video=Path("."), title="", publish_at=when, publish_now=when is None)
+    set_visibility(page, job, root=pop)
+    pop.locator("#save-button").click()  # «ОК» в окне доступа
+    _pause(page, 1000)
+    save = page.locator("ytcp-button#save")
+    page.wait_for_function("() => document.querySelector('ytcp-button#save')?.getAttribute('aria-disabled') === 'false'",
+                           timeout=15_000)
+    save.click()
+    page.wait_for_function("() => document.querySelector('ytcp-button#save')?.getAttribute('aria-disabled') === 'true'",
+                           timeout=30_000)
+    _pause(page, 1500)
+    for sel in ("ytcp-video-share-dialog #close-button", "ytcp-prechecks-warning-dialog #primary-action-button"):
+        b = page.locator(sel)
+        if b.count() and b.first.is_visible():
+            b.first.click()
+    side = page.locator("ytcp-video-metadata-editor-sidepanel").inner_text()
+    want = ("Для всех", "Public") if when is None else ("Отложенная публикация", "Scheduled")
+    if not any(w in side for w in want):
+        raise UploadError(f"После сохранения доступ не «{want[0]}»: {' '.join(side.split())[:120]}")
 
 
 def wait_upload_finished(page: Page):
@@ -560,15 +648,36 @@ def click_next(page: Page):
     _pause(page, 1200)
 
 
-def finish(page: Page):
+CHECKS_TIMEOUT_S = 15 * 60
+
+
+def _click_done(page: Page):
     page.wait_for_function(f"() => document.querySelector('{DLG} #done-button')?.getAttribute('aria-disabled') === 'false'",
                            timeout=60_000)
     page.locator(f"{DLG} #done-button").click()
+
+
+def finish(page: Page, log=print):
+    deadline = time.time() + CHECKS_TIMEOUT_S
+    _click_done(page)
     # возможные диалоги после «Сохранить/Запланировать»
-    for _ in range(20):
+    idle = 0
+    while idle < 20:
         _pause(page, 1000)
-        for sel in ("ytcp-prechecks-warning-dialog #primary-action-button",
-                    "ytcp-uploads-still-processing-dialog #close-button",
+        idle += 1
+        # «Проверка видео ещё продолжается»: «ОК» возвращает в окно загрузки, НЕ публикуя.
+        # Ждём проверку и жмём «Опубликовать» снова
+        ok = page.locator("ytcp-prechecks-warning-dialog #primary-action-button")
+        if ok.count() and ok.first.is_visible():
+            ok.first.click()
+            if time.time() > deadline:
+                raise UploadError("YouTube не закончил проверку видео за 15 минут — ролик остался черновиком")
+            log("  YouTube ещё проверяет видео, жду…")
+            page.wait_for_timeout(20_000)
+            _click_done(page)
+            idle = 0
+            continue
+        for sel in ("ytcp-uploads-still-processing-dialog #close-button",
                     "ytcp-video-share-dialog #close-button"):
             b = page.locator(sel)
             if b.count() and b.first.is_visible():
@@ -610,5 +719,5 @@ def upload(page: Page, job: VideoJob, channel_id: str, handle: str = "", account
     if dry_run:
         notes.append("тестовый режим: не нажато «Сохранить», ролик остался приватным черновиком")
         return Result(video_id, url, False, notes)
-    finish(page)
+    finish(page, log)
     return Result(video_id, url, True, notes)

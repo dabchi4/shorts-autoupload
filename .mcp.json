@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "shorts-studio": {
+      "type": "stdio",
+      "command": "C:/!WibeCode/ShortsStudio/.venv/Scripts/python.exe",
+      "args": ["C:/!WibeCode/ShortsStudio/mcp_server.py"]
+    }
+  }
+}
