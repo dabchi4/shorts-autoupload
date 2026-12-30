@@ -86,7 +86,7 @@ class Bridge(unittest.TestCase):
         f, posts = self.folder(), {"p": {"status": "scheduled"}}
         info.mark_uploaded(f, self.tt.marker, post_id="p")
         ask = Namespace(section="тт", folder=str(f), id="p")
-        with mock.patch.multiple(buffer, load_cfg=dict, get_post=lambda c, i: posts.get(i), delete_post=lambda c, i: posts.pop(i)), \
+        with mock.patch.multiple(buffer, load_cfg=dict, look_post=lambda c, i: posts.get(i), delete_post=lambda c, i: posts.pop(i)), \
                 mock.patch.object(api, "upload_lock", lambda *a: mock.MagicMock()):
             api.cmd_cancel(ask)
             self.assertFalse((f / self.tt.marker).exists())

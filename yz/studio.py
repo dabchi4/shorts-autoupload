@@ -678,12 +678,12 @@ def finish(page: Page, log=print):
     deadline = time.time() + CHECKS_TIMEOUT_S
     _click_done(page)
     # возможные диалоги после «Сохранить/Запланировать»
-    idle = 0
+    idle, again = 0, False
     while idle < 20:
         _pause(page, 1000)
         idle += 1
-        # «Проверка видео ещё продолжается»: «ОК» возвращает в окно загрузки, НЕ публикуя.
-        # Ждём проверку и жмём «Опубликовать» снова
+        # «Проверка видео ещё продолжается»: «ОК» чаще возвращает в окно загрузки, НЕ публикуя, и тогда жмём «Опубликовать»
+        # снова. Но бывает, что YouTube сразу сохраняет ролик и показывает «Обработка видео»: кнопки больше нет, всё готово
         ok = page.locator("ytcp-prechecks-warning-dialog #primary-action-button")
         if ok.count() and ok.first.is_visible():
             ok.first.click()
@@ -691,9 +691,7 @@ def finish(page: Page, log=print):
                 raise UploadError("YouTube не закончил проверку видео за 15 минут — ролик остался черновиком")
             log("  YouTube ещё проверяет видео, жду…")
             page.wait_for_timeout(20_000)
-            _click_done(page)
-            idle = 0
-            continue
+            idle, again = 0, True
         for sel in ("ytcp-uploads-still-processing-dialog #close-button",
                     "ytcp-video-share-dialog #close-button"):
             b = page.locator(sel)
@@ -702,6 +700,13 @@ def finish(page: Page, log=print):
                 _pause(page, 800)
         if not page.locator(f"{DLG} tp-yt-paper-dialog#dialog").is_visible():
             return
+        if again and idle:
+            done = page.locator(f"{DLG} #done-button")
+            if done.count() and done.first.get_attribute("aria-disabled") == "false":
+                done.first.click()
+                idle, again = 0, False
+            elif time.time() < deadline:
+                idle = 1  # кнопка ещё неактивна: YouTube занят
     raise UploadError("Окно загрузки не закрылось после сохранения")
 
 

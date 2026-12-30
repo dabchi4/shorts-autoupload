@@ -9,7 +9,7 @@ python studio_api.py cancel --section СЕКЦИЯ (--folder ПАПКА | --id I
 python studio_api.py link   --section СЕКЦИЯ --folder ПАПКА --id ID     (ролик уже на канале: поставить метку)
 
 КАНАЛ — секция YouTube из channels.ini. Ответ: {"ok": true, …} или {"ok": false, "kind": …, "error": …}.
-kind: login, window, shard, limit, duplicate, busy, queue_full, too_far, too_soon, published, missing, other.
+kind: login, window, shard, limit, buffer_limit (с until), duplicate, busy, queue_full, too_far, too_soon, published, missing, other.
 Перенос в TikTok — это cancel, затем upload: сначала снимаем старый пост, иначе при сбое ролик выйдет дважды.
 """
 from __future__ import annotations
@@ -210,17 +210,22 @@ def save_cache(name: str, items: list[dict]):
     os.replace(tmp, CACHE)
 
 
-def read_tiktok(s):
+def tiktok_box(s) -> dict | None:
+    """Посты TikTok из общего снимка Buffer: без запроса, вместе с тем, что мы только что поставили или сняли."""
     from yz import buffer
-    cfg = buffer.load_cfg()
-    bch = buffer.channel(cfg, s.defaults["tiktok_account"])
-    items = [{**r, "state": STATE[r["status"]]} for r in buffer.list_posts(cfg, bch["id"])]
-    try:
-        for r in buffer.list_posts(cfg, bch["id"], ("error",)):
-            items.append({**r, "state": "error", "error": ((buffer.get_post(cfg, r["id"]) or {}).get("error") or {}).get("message") or "TikTok не принял ролик"})
-    except buffer.BufferError as e:
-        log(f"Buffer: ошибки постов не прочитались: {e}")
-    save_cache(s.name, items)
+    st = buffer.state()
+    c = next((c for c in st.get("channels", []) if c["service"] == "tiktok" and c["name"] == s.defaults.get("tiktok_account")), None)
+    if not c:
+        return None
+    items = [{**r, "state": STATE[r["status"]], "error": None} for r in buffer.rows_of(st, c["id"])]
+    items += [{**r, "state": "error", "error": r["error"] or "TikTok не принял ролик"} for r in buffer.rows_of(st, c["id"], ("error",))]
+    return {"at": datetime.fromtimestamp(st["at"]).isoformat(timespec="seconds"), "items": items}
+
+
+def read_tiktok(s):
+    """Один запрос на все аккаунты: следующий канал возьмёт тот же снимок."""
+    from yz import buffer
+    buffer.channel(buffer.load_cfg(), s.defaults["tiktok_account"], max_age=60)
 
 
 def read_youtube(page, s):
@@ -332,6 +337,8 @@ def cmd_calendar(a) -> dict:
                 errors += [{"channel": c["key"], "platform": "youtube", **reason(e)} for c in left]
     boxes, out = cache(), []
     for c in chosen:
+        if t := c["sections"].get("tiktok"):
+            boxes[t.name] = tiktok_box(t) or boxes.get(t.name)
         out.append({"key": c["key"], "at": {p: (boxes.get(s.name) or {}).get("at") for p, s in c["sections"].items()},
                     "entries": [e for p, s in c["sections"].items() for e in entries(p, s, boxes.get(s.name))]})
     return {"channels": out, "errors": errors}
@@ -370,7 +377,7 @@ def browser(profile: str):
 
 # ---------- запись на площадки ----------
 
-RULES = [("published", r"уже вышел"), ("login", r"не залогинен|auth-confirmation|подтвердить, что это вы"), ("window", r"уже открыт из окна ShardBrowser"),
+RULES = [("buffer_limit", r"Buffer: лимит запросов"), ("published", r"уже вышел"), ("login", r"не залогинен|auth-confirmation|подтвердить, что это вы"), ("window", r"уже открыт из окна ShardBrowser"),
          ("duplicate", r"похоже, уже на канале"), ("queue_full", r"очередь Buffer заполнена"), ("too_far", r"дальше 10 дней"),
          ("too_soon", r"время уже прошло или слишком близко"), ("busy", r"Заливка занята"), ("shard", r"ShardBrowser|40325"),
          ("limit", r"лимит|\blimit\b")]
@@ -384,7 +391,14 @@ def reason(e: Exception) -> dict:
     if isinstance(e, Fail):
         return {"kind": e.kind, "error": hide(str(e)), **e.more}
     text = str(e).strip().split("\n")[0] or type(e).__name__
-    return {"kind": "busy" if isinstance(e, Busy) else kind_of(text), "error": hide(text)}
+    kind = "busy" if isinstance(e, Busy) else kind_of(text)
+    return {"kind": kind, "error": hide(text), **until(kind)}
+
+
+def until(kind: str) -> dict:
+    """Когда откроется лимит Buffer: программа подождёт ровно до этого времени."""
+    from yz import buffer
+    return {"until": buffer.state().get("blocked")} if kind == "buffer_limit" else {}
 
 
 def own_folder(s, path: str) -> Path:
@@ -436,7 +450,10 @@ def cmd_upload(a) -> dict:
         text = text.split(". Проверь")[0]
     if text == "Нечего заливать":
         text = "Заливщик не взял эту папку: проверьте skip.txt и исключения канала"
-    raise Fail(kind_of(text), hide(text), **more)
+    kind = kind_of(text)
+    if kind == "buffer_limit":
+        text = text[text.index("Buffer: лимит"):].split("  (")[0]
+    raise Fail(kind, hide(text), **more, **until(kind))
 
 
 def remark(f: Path | None, s, u: dict | None, **new):
@@ -482,13 +499,11 @@ def cmd_cancel(a) -> dict:
     from yz import buffer
     with upload_lock("Shorts Studio снимает ролик из TikTok", 1800, log):
         cfg = buffer.load_cfg()
-        post = buffer.get_post(cfg, vid)
+        post = buffer.look_post(cfg, vid)
         if post and post["status"] in ("sent", "sending"):
             raise Fail("published", "Ролик уже вышел в TikTok, снять его отсюда нельзя")
         if post:
-            buffer.delete_post(cfg, vid)
-            if buffer.get_post(cfg, vid):
-                raise Fail("other", "Buffer не удалил пост")
+            buffer.delete_post(cfg, vid)  # отказ Buffer здесь станет ошибкой, перечитывать пост не нужно
         if f and u:
             log(f"{s.name}: пост {vid} снят, метка убрана: {json.dumps(u, ensure_ascii=False)}")
             (f / s.marker).unlink(missing_ok=True)  # с меткой ролик больше никогда не поставится
@@ -501,7 +516,8 @@ def cmd_link(a) -> dict:
     f = own_folder(s, a.folder)
     if s.already_posted(f):
         raise Fail("published", "Метка уже есть")
-    r = next((r for r in (cache().get(s.name) or {}).get("items", []) if r["id"] == a.id), {})
+    box = tiktok_box(s) if s.platform == "buffer" else None
+    r = next((r for r in (box or cache().get(s.name) or {}).get("items", []) if r["id"] == a.id), {})
     data = {"title": r.get("title") or f.name, "channel": s.name, "status": r.get("status") or "", "how": HOW}
     if s.platform == "youtube":
         data.update(video_id=a.id, url=_url("youtube", a.id), publish_at=None)

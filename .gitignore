@@ -11,6 +11,7 @@ buffer_config.json
 
 # рабочие файлы
 buffer_posts.json
+buffer_state*
 studio_cache.json
 .upload.*
 upload.log
