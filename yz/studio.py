@@ -559,7 +559,13 @@ def publish_now_on_edit(page: Page, video_id: str, account: int = 0):
     reschedule_on_edit(page, video_id, None, account)
 
 
-PUBLIC, SCHEDULED, PRIVATE = ("Для всех", "Public"), ("Отложенная публикация", "Scheduled"), ("Ограниченный доступ", "Private")
+PUBLIC, SCHEDULED, PRIVATE = ("Для всех", "Public"), ("Отложенная публикация", "Scheduled"), ("Ограниченный", "Private")
+
+
+def _access_on_edit(page: Page) -> str:
+    """Что написано в поле «Параметры доступа». Всю боковую панель читать нельзя: в ней ещё имя файла,
+    а в нём могут быть те же слова. Закрытый ролик здесь подписан «Ограниченный», без слова «доступ»."""
+    return " ".join(page.locator("ytcp-video-metadata-editor-sidepanel ytcp-video-metadata-visibility").first.inner_text().split())
 
 
 def reschedule_on_edit(page: Page, video_id: str, when: datetime | None, account: int = 0, keep_public: bool = False):
@@ -579,10 +585,10 @@ def _visibility_on_edit(page: Page, video_id: str, job: VideoJob, want: tuple, a
     page.goto(f"https://studio.youtube.com/video/{video_id}/edit?authuser={account}", wait_until="domcontentloaded")
     page.wait_for_selector("#title-textarea #textbox", timeout=60_000)
     _pause(page, 2000)
-    side = page.locator("ytcp-video-metadata-editor-sidepanel").inner_text()
-    if keep_public and any(w in side for w in PUBLIC) and not any(w in side for w in SCHEDULED):
+    access = _access_on_edit(page)
+    if keep_public and any(w in access for w in PUBLIC):
         raise UploadError("Ролик уже вышел на YouTube, поэтому его публикацию не меняю")
-    if want is PRIVATE and any(w in side for w in PRIVATE) and not any(w in side for w in SCHEDULED):
+    if want is PRIVATE and any(w in access for w in PRIVATE):
         return  # уже снят
     page.locator("ytcp-video-metadata-editor-sidepanel #select-button").first.click()
     pop = page.locator("ytcp-video-visibility-edit-popup")
@@ -601,9 +607,12 @@ def _visibility_on_edit(page: Page, video_id: str, job: VideoJob, want: tuple, a
         b = page.locator(sel)
         if b.count() and b.first.is_visible():
             b.first.click()
-    side = page.locator("ytcp-video-metadata-editor-sidepanel").inner_text()
-    if not any(w in side for w in want) or want is PRIVATE and any(w in side for w in SCHEDULED):
-        raise UploadError(f"После сохранения доступ не «{want[0]}»: {' '.join(side.split())[:120]}")
+    for _ in range(10):  # надпись иногда обновляется не сразу
+        access = _access_on_edit(page)
+        if any(w in access for w in want):
+            return
+        _pause(page, 1000)
+    raise UploadError(f"После сохранения доступ не «{want[0]}»: {access[:120]}")
 
 
 def wait_upload_finished(page: Page):
